@@ -18,6 +18,7 @@ from isaaclab.test.utils import DeviceScope, test_devices
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "isaaclab" / "test" / "sim"))
 
+import numpy as np
 import pytest
 import torch
 import warp as wp
@@ -231,4 +232,89 @@ def test_world_attached_pose_read_and_write(device):
     ret_pos, ret_quat = view.get_world_poses()
     torch.testing.assert_close(ret_pos.torch, wp.to_torch(new_pos), atol=1e-5, rtol=0)
     torch.testing.assert_close(ret_quat.torch, wp.to_torch(new_quat), atol=1e-5, rtol=0)
+    ctx.__exit__(None, None, None)
+
+
+# ==================================================================
+# Newton edge case: heterogeneous clone plan (per-env asset variants)
+# ==================================================================
+
+# prototype per env for the two cube variants; deliberately not contiguous, so prototype groups interleave
+HETERO_ASSIGNMENT = (1, 1, 0, 0, 0, 1, 0, 1)
+FIXED_MARKER_POS = (0.3, -0.2, 1.5)
+
+
+@configclass
+class _HeteroSceneCfg(InteractiveSceneCfg):
+    cube: RigidObjectCfg = RigidObjectCfg(
+        prim_path="{ENV_REGEX_NS}/Cube",
+        spawn=sim_utils.MultiAssetSpawnerCfg(
+            assets_cfg=[
+                sim_utils.CuboidCfg(
+                    size=(side, side, side),
+                    rigid_props=sim_utils.UsdPhysicsRigidBodyCfg(),
+                    mass_props=sim_utils.MassCfg(mass=1.0),
+                    collision_props=sim_utils.UsdPhysicsCollisionCfg(),
+                )
+                for side in (0.1, 0.2)
+            ],
+            random_choice=False,
+        ),
+        init_state=RigidObjectCfg.InitialStateCfg(pos=(0.0, 0.0, 1.0)),
+    )
+    # uniform across envs, like a robot in a scene whose objects vary per env
+    probe: RigidObjectCfg = RigidObjectCfg(
+        prim_path="{ENV_REGEX_NS}/Probe",
+        spawn=sim_utils.CuboidCfg(
+            size=(0.05, 0.05, 0.05),
+            rigid_props=sim_utils.UsdPhysicsRigidBodyCfg(),
+            mass_props=sim_utils.MassCfg(mass=0.1),
+            collision_props=sim_utils.UsdPhysicsCollisionCfg(),
+        ),
+        init_state=RigidObjectCfg.InitialStateCfg(pos=(0.5, 0.0, 1.0)),
+    )
+    # body-local frame on the uniform body, declared like a mounted camera
+    mount: AssetBaseCfg = AssetBaseCfg(
+        prim_path="{ENV_REGEX_NS}/Probe/CameraMount",
+        spawn=sim_utils.PinholeCameraCfg(),
+        init_state=AssetBaseCfg.InitialStateCfg(pos=CHILD_OFFSET),
+    )
+    # world-fixed per-env frame, like a fixed camera
+    marker: AssetBaseCfg = AssetBaseCfg(
+        prim_path="{ENV_REGEX_NS}/FixedMarker",
+        spawn=sim_utils.PinholeCameraCfg(),
+        init_state=AssetBaseCfg.InitialStateCfg(pos=FIXED_MARKER_POS),
+    )
+
+
+@pytest.mark.parametrize("device", test_devices())
+def test_heterogeneous_clone_plan_views_follow_env_order(device):
+    """With per-env asset variants, view index ``i`` must be env ``i``.
+
+    Sites are collected per clone-plan world-prototype group, so without sorting they come out grouped by
+    prototype, and consumers that pair view index ``i`` with world ``i`` (cameras and renderers) see another
+    env's frame. Covers a body-local frame on a uniform body and a world-fixed frame.
+    """
+    num_envs = len(HETERO_ASSIGNMENT)
+    ctx = _sim_context(device, num_envs=num_envs)
+    sim = ctx.__enter__()
+    sim._app_control_on_stop_handle = None
+    scene_cfg = _HeteroSceneCfg(num_envs=num_envs, env_spacing=2.0)
+    scene_cfg.clone_cfg.clone_strategy = lambda weights, n: np.asarray(HETERO_ASSIGNMENT[:n])
+    scene = InteractiveScene(scene_cfg)
+
+    sim.reset()
+    mount_view = FrameView("/World/envs/env_[^/]+/Probe/CameraMount", device=device)
+    fixed_view = FrameView("/World/envs/env_[^/]+/FixedMarker", device=device)
+
+    assert mount_view.count == num_envs
+    assert fixed_view.count == num_envs
+    model = NewtonManager.get_model()
+    body_labels = list(model.body_label)
+    body_q_t = wp.to_torch(NewtonManager.get_state_0().body_q)
+    probe_pos = torch.stack([body_q_t[body_labels.index(f"/World/envs/env_{i}/Probe"), :3] for i in range(num_envs)])
+    expected_mount = probe_pos + torch.tensor(CHILD_OFFSET, device=device)
+    torch.testing.assert_close(mount_view.get_world_poses()[0].torch, expected_mount, atol=1e-5, rtol=0)
+    expected_fixed = scene.env_origins + torch.tensor(FIXED_MARKER_POS, device=device)
+    torch.testing.assert_close(fixed_view.get_world_poses()[0].torch, expected_fixed, atol=1e-5, rtol=0)
     ctx.__exit__(None, None, None)

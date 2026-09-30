@@ -445,9 +445,11 @@ class NewtonSiteFrameView(BaseFrameView):
         site_map = NewtonManager._cl_site_index_map
         body_t = wp.to_torch(model.shape_body)
         xform_t = wp.to_torch(model.shape_transform)
+        shape_world = model.shape_world.numpy()
         site_bodies: list[int] = []
         site_locals: list[list[float]] = []
         site_scales: list[tuple[float, float, float]] = []
+        site_worlds: list[int] = []
         site_prim_paths: list[str] | None = []
 
         for site_label, scale, label_paths in zip(
@@ -461,9 +463,10 @@ class NewtonSiteFrameView(BaseFrameView):
                 site_bodies.append(int(body_t[site_idx].item()))
                 site_locals.append([float(v) for v in xform_t[site_idx].tolist()])
                 site_scales.append(scale)
+                site_worlds.append(int(shape_world[site_idx]))
             site_prim_paths = _extend_prim_paths(site_prim_paths, label_paths, len(site_indices))
 
-        self._create_buffers(site_bodies, site_locals, site_scales, site_prim_paths)
+        self._create_buffers(site_bodies, site_locals, site_scales, site_prim_paths, site_worlds)
 
     def _initialize_from_specs(self, model) -> None:
         """Initialize arrays directly from resolved specs and Newton body labels."""
@@ -474,9 +477,11 @@ class NewtonSiteFrameView(BaseFrameView):
         # paths through this map keeps the common per-environment case linear; genuine
         # regex patterns (e.g. the cloned ``.*`` pattern) still fall back to a full scan.
         label_to_index = {label: idx for idx, label in enumerate(body_labels)}
+        body_world = model.body_world.numpy()
         site_bodies: list[int] = []
         site_locals: list[list[float]] = []
         site_scales: list[tuple[float, float, float]] = []
+        site_worlds: list[int] = []
         site_prim_paths: list[str] | None = []
 
         for body_patterns, xform, scale, per_world, env_ids, spec_paths in self._site_specs:
@@ -490,11 +495,13 @@ class NewtonSiteFrameView(BaseFrameView):
                         site_bodies.append(WORLD_BODY_INDEX)
                         site_locals.append([float(v) for v in wp.transform_multiply(world_xform, xform)])
                         site_scales.append(scale)
+                        site_worlds.append(int(world_id))
                     site_prim_paths = _extend_prim_paths(site_prim_paths, spec_paths, len(world_ids))
                 else:
                     site_bodies.append(WORLD_BODY_INDEX)
                     site_locals.append([float(v) for v in xform])
                     site_scales.append(scale)
+                    site_worlds.append(-1)
                     site_prim_paths = _extend_prim_paths(site_prim_paths, spec_paths, 1)
                 continue
 
@@ -513,10 +520,11 @@ class NewtonSiteFrameView(BaseFrameView):
                     site_bodies.append(body_idx)
                     site_locals.append([float(v) for v in xform])
                     site_scales.append(scale)
+                    site_worlds.append(int(body_world[body_idx]))
                 spec_path = None if spec_paths is None else (spec_paths[index],)
                 site_prim_paths = _extend_prim_paths(site_prim_paths, spec_path, len(matched_indices))
 
-        self._create_buffers(site_bodies, site_locals, site_scales, site_prim_paths)
+        self._create_buffers(site_bodies, site_locals, site_scales, site_prim_paths, site_worlds)
 
     def _create_buffers(
         self,
@@ -524,8 +532,21 @@ class NewtonSiteFrameView(BaseFrameView):
         site_locals: list[list[float]],
         site_scales: list[tuple[float, float, float]],
         site_prim_paths: list[str] | None = None,
+        site_worlds: list[int] | None = None,
     ) -> None:
-        """Allocate view buffers from body indices, local transforms, and destination prim paths."""
+        """Allocate view buffers from body indices, local transforms, and destination prim paths.
+
+        Sites are collected per clone-plan world-prototype group, so with heterogeneous worlds they arrive grouped by
+        prototype. Consumers such as renderers pair view index ``i`` with world ``i``, so per-world sites are
+        stable-sorted into world order. Views holding any global site (world ``-1``) keep their collection order.
+        """
+        if site_worlds is not None and len(site_worlds) == len(site_bodies) and min(site_worlds, default=0) >= 0:
+            order = sorted(range(len(site_bodies)), key=site_worlds.__getitem__)
+            site_bodies = [site_bodies[i] for i in order]
+            site_locals = [site_locals[i] for i in order]
+            site_scales = [site_scales[i] for i in order]
+            if site_prim_paths is not None and len(site_prim_paths) == len(order):
+                site_prim_paths = [site_prim_paths[i] for i in order]
         self._count = len(site_bodies)
         paired = site_prim_paths is not None and len(site_prim_paths) == self._count
         self._site_prim_paths = site_prim_paths if paired else None
