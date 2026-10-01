@@ -653,6 +653,9 @@ class NewtonManager(PhysicsManager):
             return
         cls._reset_solver_internals_delegate(cls._world_reset_mask)
         cls._eval_fk(cls._world_reset_mask, cls._fk_reset_mask)
+        # Frame transforms otherwise refresh only in a physics step, so reads after a reset would be stale.
+        for sensor in cls._newton_frame_transform_sensors:
+            sensor.update(cls.backend.state_0)
         if cls._fk_reset_mask is not None:
             cls._fk_reset_mask.zero_()
         if cls._world_reset_mask is not None:
